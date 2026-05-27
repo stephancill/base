@@ -10,7 +10,10 @@ use alloy_consensus::{
     proofs,
 };
 use alloy_eips::{Encodable2718, eip7685::EMPTY_REQUESTS_HASH, merge::BEACON_NONCE};
-use alloy_evm::Database;
+use alloy_evm::{
+    Database,
+    block::{BlockExecutor, StateChangeSource},
+};
 use alloy_primitives::{Address, B256, Bloom, U256, logs_bloom, map::foldhash::HashMap};
 use base_access_lists::FlashblockAccessList;
 use base_builder_publish::WebSocketPublisher;
@@ -26,6 +29,7 @@ use base_execution_payload_builder::{BaseBuiltPayload, BasePayloadBuilderAttribu
 use either::Either;
 use eyre::WrapErr as _;
 use reth_basic_payload_builder::BuildOutcome;
+use reth_engine_tree::tree::{CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider};
 use reth_evm::{ConfigureEvm, execute::BlockBuilder};
 use reth_execution_types::ChangedAccount;
 use reth_node_api::{Block, BuiltPayloadExecutedBlock, PayloadBuilderError};
@@ -41,7 +45,8 @@ use reth_revm::{
 };
 use reth_transaction_pool::TransactionPool;
 use reth_trie::{HashedPostState, updates::TrieUpdates};
-use revm::Database as _;
+use reth_trie_parallel::state_root_task::{StateRootHandle, StateRootMessage};
+use revm::{Database as _, state::EvmState};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use tokio::sync::mpsc;
@@ -212,6 +217,8 @@ where
         let block_build_start_time = Instant::now();
         let BuildArguments {
             mut cached_reads,
+            execution_cache,
+            mut trie_handle,
             config,
             cancel: block_cancel,
             finalized_cell,
@@ -239,7 +246,27 @@ where
             )
             .map_err(|e| PayloadBuilderError::Other(e.into()))?;
 
-        let state_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
+        let mut state_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
+        if let Some(execution_cache) = execution_cache {
+            debug!(
+                target: "payload_builder",
+                parent_hash = ?ctx.parent().hash(),
+                "Using engine execution cache for payload build"
+            );
+            state_provider = Box::new(CachedStateProvider::new(
+                state_provider,
+                execution_cache.cache().clone(),
+                CachedStateMetrics::zeroed(CachedStateMetricsSource::Builder),
+            ));
+        }
+        let state_root_updates = trie_handle.as_ref().map(|handle| handle.updates_tx().clone());
+        if state_root_updates.is_some() {
+            debug!(
+                target: "payload_builder",
+                parent_hash = ?ctx.parent().hash(),
+                "Using engine sparse trie handle for payload state root"
+            );
+        }
         let db = StateProviderDatabase::new(state_provider);
 
         // 1. execute the pre steps and seal an early block with that
@@ -247,7 +274,7 @@ where
         let mut state =
             State::builder().with_database(cached_reads.as_db_mut(db)).with_bundle_update().build();
 
-        let mut info = execute_pre_steps(&mut state, &ctx)?;
+        let mut info = execute_pre_steps(&mut state, &ctx, state_root_updates.as_ref())?;
         let sequencer_tx_time = sequencer_tx_start_time.elapsed();
         BuilderMetrics::sequencer_tx_duration().record(sequencer_tx_time);
         BuilderMetrics::sequencer_tx_gauge().set(sequencer_tx_time);
@@ -258,11 +285,17 @@ where
 
         let skip_flashblocks_building = ctx.attributes().no_tx_pool || flashblocks_per_block == 0;
 
+        let state_root_precomputed = skip_flashblocks_building
+            .then(|| {
+                Self::precomputed_state_root(&ctx, trie_handle.take(), state_root_updates.as_ref())
+            })
+            .flatten();
         let (payload, fb_payload) = build_block(
             &mut state,
             &ctx,
             &mut info,
             skip_flashblocks_building, // need to calculate state root for CL sync or if not building flashblocks
+            state_root_precomputed,
         )?;
 
         self.payload_tx.send(payload.clone()).await.map_err(PayloadBuilderError::other)?;
@@ -436,7 +469,14 @@ where
                     &span,
                     "Payload building complete, target flashblock count reached",
                 );
-                self.finalize_payload(&mut state, &ctx, &mut info, &finalized_cell)?;
+                self.finalize_payload(
+                    &mut state,
+                    &ctx,
+                    &mut info,
+                    &finalized_cell,
+                    trie_handle.take(),
+                    state_root_updates.as_ref(),
+                )?;
                 return Ok(());
             }
 
@@ -452,6 +492,7 @@ where
                     &publish_guard,
                     &fb_span,
                     &mut executed_sender_nonces,
+                    state_root_updates.as_ref(),
                 )
                 .await
             {
@@ -464,7 +505,14 @@ where
                         &span,
                         "Payload building complete, job cancelled or target flashblock count reached",
                     );
-                    self.finalize_payload(&mut state, &ctx, &mut info, &finalized_cell)?;
+                    self.finalize_payload(
+                        &mut state,
+                        &ctx,
+                        &mut info,
+                        &finalized_cell,
+                        trie_handle.take(),
+                        state_root_updates.as_ref(),
+                    )?;
                     return Ok(());
                 }
                 Err(err) => {
@@ -491,7 +539,14 @@ where
                         &span,
                         "Payload building complete, channel closed or job cancelled",
                     );
-                    self.finalize_payload(&mut state, &ctx, &mut info, &finalized_cell)?;
+                    self.finalize_payload(
+                        &mut state,
+                        &ctx,
+                        &mut info,
+                        &finalized_cell,
+                        trie_handle.take(),
+                        state_root_updates.as_ref(),
+                    )?;
                     return Ok(());
                 }
             }
@@ -513,6 +568,7 @@ where
         publish_guard: &parking_lot::Mutex<()>,
         span: &tracing::Span,
         executed_sender_nonces: &mut HashMap<Address, u64>,
+        state_root_updates: Option<&crossbeam_channel::Sender<StateRootMessage>>,
     ) -> eyre::Result<Option<FlashblocksExtraCtx>> {
         let flashblock_index = ctx.flashblock_index();
         let target_gas_for_batch = ctx.extra.target_gas_for_batch;
@@ -582,7 +638,7 @@ where
             block_uncompressed_size_limit: ctx.builder_config.max_uncompressed_block_size,
         };
         let diag = ctx
-            .execute_best_transactions(info, state, best_txs, &limits)
+            .execute_best_transactions(info, state, best_txs, &limits, state_root_updates)
             .wrap_err("failed to execute best transactions")?;
 
         // Evict permanently rejected transactions from the iterator and pool.
@@ -644,7 +700,7 @@ where
             .set(payload_transaction_simulation_time);
 
         let total_block_built_duration = Instant::now();
-        let build_result = build_block(state, ctx, info, ctx.attributes().no_tx_pool);
+        let build_result = build_block(state, ctx, info, ctx.attributes().no_tx_pool, None);
         let total_block_built_duration = total_block_built_duration.elapsed();
         BuilderMetrics::total_block_built_duration().record(total_block_built_duration);
         BuilderMetrics::total_block_built_gauge().set(total_block_built_duration);
@@ -815,15 +871,19 @@ where
         ctx: &BasePayloadBuilderCtx,
         info: &mut ExecutionInfo,
         finalized_cell: &BlockCell<BaseBuiltPayload>,
+        trie_handle: Option<StateRootHandle>,
+        state_root_updates: Option<&crossbeam_channel::Sender<StateRootMessage>>,
     ) -> Result<(), PayloadBuilderError>
     where
         DB: Database<Error = ProviderError> + AsRef<P>,
         P: StateRootProvider + HashedPostStateProvider + StorageRootProvider,
     {
         let start_time = Instant::now();
+        let state_root_precomputed =
+            Self::precomputed_state_root(ctx, trie_handle, state_root_updates);
 
         // Build the final block WITH state root computed
-        let (final_payload, _) = build_block(state, ctx, info, true)?;
+        let (final_payload, _) = build_block(state, ctx, info, true, state_root_precomputed)?;
 
         ctx.flush_rejected_txs(info);
 
@@ -839,6 +899,38 @@ where
         finalized_cell.set(final_payload);
 
         Ok(())
+    }
+
+    fn precomputed_state_root(
+        ctx: &BasePayloadBuilderCtx,
+        mut trie_handle: Option<StateRootHandle>,
+        state_root_updates: Option<&crossbeam_channel::Sender<StateRootMessage>>,
+    ) -> Option<(B256, TrieUpdates)> {
+        let mut handle = trie_handle.take()?;
+        if let Some(sender) = state_root_updates {
+            let _ = sender.send(StateRootMessage::FinishedStateUpdates);
+        }
+
+        match handle.state_root() {
+            Ok(outcome) => {
+                debug!(
+                    target: "payload_builder",
+                    block_number = ctx.block_number(),
+                    state_root = ?outcome.state_root,
+                    "Received state root from sparse trie"
+                );
+                Some((outcome.state_root, Arc::unwrap_or_clone(outcome.trie_updates)))
+            }
+            Err(err) => {
+                warn!(
+                    target: "payload_builder",
+                    block_number = ctx.block_number(),
+                    %err,
+                    "Sparse trie state root failed; falling back to synchronous state root"
+                );
+                None
+            }
+        }
     }
 
     /// Calculate number of flashblocks, taking time drift into account.
@@ -918,18 +1010,30 @@ struct FlashblocksMetadata {
 pub(crate) fn execute_pre_steps<DB>(
     state: &mut State<DB>,
     ctx: &BasePayloadBuilderCtx,
+    state_root_updates: Option<&crossbeam_channel::Sender<StateRootMessage>>,
 ) -> Result<ExecutionInfo, PayloadBuilderError>
 where
     DB: Database<Error = ProviderError> + std::fmt::Debug + revm::Database,
 {
     // 1. apply pre-execution changes
-    ctx.evm_config
+    let mut builder = ctx
+        .evm_config
         .builder_for_next_block(state, ctx.parent(), ctx.block_env_attributes.clone())
-        .map_err(PayloadBuilderError::other)?
-        .apply_pre_execution_changes()?;
+        .map_err(PayloadBuilderError::other)?;
+    if let Some(sender) = state_root_updates {
+        let sender = sender.clone();
+        builder.executor_mut().set_state_hook(Some(Box::new(
+            move |source: StateChangeSource, state: &EvmState| {
+                let _ = sender.send(StateRootMessage::StateUpdate(source.into(), state.clone()));
+            },
+        )));
+    }
+    builder.apply_pre_execution_changes()?;
+    builder.executor_mut().set_state_hook(None);
+    drop(builder);
 
     // 2. execute sequencer transactions
-    let info = ctx.execute_sequencer_transactions(state)?;
+    let info = ctx.execute_sequencer_transactions(state, state_root_updates)?;
 
     Ok(info)
 }
@@ -939,6 +1043,7 @@ pub(crate) fn build_block<DB, P>(
     ctx: &BasePayloadBuilderCtx,
     info: &mut ExecutionInfo,
     calculate_state_root: bool,
+    state_root_precomputed: Option<(B256, TrieUpdates)>,
 ) -> Result<(BaseBuiltPayload, FlashblocksPayloadV1), PayloadBuilderError>
 where
     DB: Database<Error = ProviderError> + AsRef<P> + revm::Database,
@@ -979,7 +1084,12 @@ where
     let mut trie_output = TrieUpdates::default();
     let mut hashed_state = HashedPostState::default();
 
-    if calculate_state_root {
+    if let Some((precomputed_root, precomputed_updates)) = state_root_precomputed {
+        state_root = precomputed_root;
+        trie_output = precomputed_updates;
+        let state_provider = state.database.as_ref();
+        hashed_state = state_provider.hashed_post_state(&state.bundle_state);
+    } else if calculate_state_root {
         let state_provider = state.database.as_ref();
         hashed_state = state_provider.hashed_post_state(&state.bundle_state);
         (state_root, trie_output) =
@@ -1234,7 +1344,7 @@ mod tests {
         let mut info = ExecutionInfo::default();
 
         let (payload, fb_payload) =
-            build_block::<_, NoopProvider>(&mut state, &ctx, &mut info, false)
+            build_block::<_, NoopProvider>(&mut state, &ctx, &mut info, false, None)
                 .expect("build_block should succeed for an empty block");
 
         // Block number must be parent + 1.
@@ -1266,7 +1376,7 @@ mod tests {
         let mut info = ExecutionInfo::default();
 
         let (payload, _fb_payload) =
-            build_block::<_, NoopProvider>(&mut state, &ctx, &mut info, true)
+            build_block::<_, NoopProvider>(&mut state, &ctx, &mut info, true, None)
                 .expect("build_block with state root should succeed");
 
         // NoopProvider returns B256::default() for all state root queries,
@@ -1301,7 +1411,7 @@ mod tests {
         let mut state = State::builder().with_database(db).with_bundle_update().build();
         let mut info = ExecutionInfo::default();
 
-        let err = build_block::<_, NoopProvider>(&mut state, &ctx, &mut info, false)
+        let err = build_block::<_, NoopProvider>(&mut state, &ctx, &mut info, false, None)
             .expect_err("build_block should fail on block number mismatch");
 
         let msg = err.to_string();
@@ -1330,7 +1440,7 @@ mod tests {
         let mut state = State::builder().with_database(db).with_bundle_update().build();
         let mut info = ExecutionInfo::default();
 
-        let err = build_block::<_, NoopProvider>(&mut state, &ctx, &mut info, false)
+        let err = build_block::<_, NoopProvider>(&mut state, &ctx, &mut info, false, None)
             .expect_err("build_block should fail without beacon block root");
 
         let msg = err.to_string();
