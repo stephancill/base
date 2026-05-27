@@ -436,7 +436,9 @@ impl<S: SecurityAccounting, P: Policy> B20SecurityToken<S, P> {
     /// Converts a token balance to shares: `balance * sharesToTokensRatio / WAD`.
     fn to_shares(&self, balance: U256) -> base_precompile_storage::Result<U256> {
         let ratio = self.accounting.shares_to_tokens_ratio()?;
-        Ok(balance.saturating_mul(ratio) / WAD)
+        let product =
+            balance.checked_mul(ratio).ok_or_else(BasePrecompileError::under_overflow)?;
+        Ok(product / WAD)
     }
 
     /// Performs a security-specific redeem: share-based floor check, burn, security `Redeemed` event.
@@ -470,7 +472,10 @@ impl<S: SecurityAccounting, P: Policy> B20SecurityToken<S, P> {
             return Err(BasePrecompileError::revert(IB20::InvalidAmount {}));
         }
         let ratio = self.accounting.shares_to_tokens_ratio()?;
-        let shares = amount.saturating_mul(ratio) / WAD;
+        let shares = amount
+            .checked_mul(ratio)
+            .ok_or_else(BasePrecompileError::under_overflow)?
+            / WAD;
         let minimum = self.accounting.minimum_redeemable()?;
         if shares == U256::ZERO || shares < minimum {
             return Err(BasePrecompileError::revert(IB20Security::BelowMinimumRedeemable {
